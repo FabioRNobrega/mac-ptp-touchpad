@@ -15,7 +15,9 @@
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hid/IOHIDManager.h>
+#include <IOKit/hidsystem/IOHIDEventSystemClient.h>
 #include <IOKit/hidsystem/IOHIDLib.h>
+#include <IOKit/hidsystem/IOHIDServiceClient.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -43,6 +45,7 @@ static int    g_verbose = 0;
 static int    g_natural = 1;
 static int    g_need_conf = 1;
 static int    g_force   = 0;     // drive touchpads with an unknown report layout
+static int    g_swap_cmd_ctrl = 0; // swap Control and Command on this keyboard
 static int    g_corner  = 1;     // bottom-right press = right click
 static double g_area_h  = 0.20; // button strip height as a fraction of the pad
 static uint8_t g_buf[128];
@@ -86,6 +89,83 @@ static int has_known_layout(IOHIDDeviceRef dev) {
         if (!memcmp(p + i, ymax, sizeof ymax)) found_y = 1;
     }
     return found_sig && found_x && found_y;
+}
+
+// ------------------------------------------------------------ key remapping
+//
+// Swap Control and Command on this keyboard only, so a Windows-layout keyboard
+// gets Ctrl+C / Ctrl+V. This sets the same per-device "UserKeyMapping" property
+// as `hidutil property --set`. macOS drops it when the keyboard disconnects, so
+// it is applied again every time the keyboard is matched.
+
+static int number_prop(IOHIDServiceClientRef s, CFStringRef key, long *out) {
+    CFTypeRef v = IOHIDServiceClientCopyProperty(s, key);
+    int ok = v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, kCFNumberLongType, out);
+    if (v) CFRelease(v);
+    return ok;
+}
+
+static CFDictionaryRef key_pair(uint64_t src, uint64_t dst) {
+    CFNumberRef s = CFNumberCreate(NULL, kCFNumberSInt64Type, &src);
+    CFNumberRef d = CFNumberCreate(NULL, kCFNumberSInt64Type, &dst);
+    const void *k[] = {CFSTR("HIDKeyboardModifierMappingSrc"), CFSTR("HIDKeyboardModifierMappingDst")};
+    const void *v[] = {s, d};
+    CFDictionaryRef dict = CFDictionaryCreate(NULL, k, v, 2, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    CFRelease(s); CFRelease(d);
+    return dict;
+}
+
+// Returns the number of keyboard services the mapping was applied to.
+static int apply_key_mapping(void) {
+    // HID keyboard page (7) usages: Left Ctrl E0, Left GUI/Command E3,
+    // Right Ctrl E4, Right GUI/Command E7.
+    const uint64_t P = 0x700000000ULL;
+    CFDictionaryRef pairs[] = {
+        key_pair(P | 0xE0, P | 0xE3), key_pair(P | 0xE3, P | 0xE0),
+        key_pair(P | 0xE4, P | 0xE7), key_pair(P | 0xE7, P | 0xE4),
+    };
+    CFArrayRef map = CFArrayCreate(NULL, (const void **)pairs, 4, &kCFTypeArrayCallBacks);
+    for (int i = 0; i < 4; i++) CFRelease(pairs[i]);
+
+    int applied = 0;
+    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreateSimpleClient(NULL);
+    CFArrayRef services = client ? IOHIDEventSystemClientCopyServices(client) : NULL;
+    for (CFIndex i = 0; services && i < CFArrayGetCount(services); i++) {
+        IOHIDServiceClientRef s = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
+        long vid = -1, pid = -1;
+        if (!number_prop(s, CFSTR(kIOHIDVendorIDKey), &vid) || vid != g_vendor) continue;
+        if (!number_prop(s, CFSTR(kIOHIDProductIDKey), &pid) || pid != g_product) continue;
+        if (!IOHIDServiceClientConformsTo(s, kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard)) continue;
+        if (IOHIDServiceClientSetProperty(s, CFSTR("UserKeyMapping"), map)) applied++;
+    }
+    if (services) CFRelease(services);
+    if (client) CFRelease(client);
+    CFRelease(map);
+    return applied;
+}
+
+static int g_map_tries = 0;
+
+static void key_mapping_retry(CFRunLoopTimerRef timer, void *info) {
+    (void)info;
+    int n = apply_key_mapping();
+    if (n > 0 || ++g_map_tries >= 10) {
+        printf(n > 0 ? "Control and Command swapped on this keyboard.\n"
+                     : "Could not swap Control and Command: keyboard service not found.\n");
+        fflush(stdout);
+        CFRunLoopTimerInvalidate(timer);
+    }
+}
+
+// The keyboard's event service can appear a moment after the device itself,
+// so try now and then once a second for up to 10 seconds.
+static void schedule_key_mapping(void) {
+    g_map_tries = 0;
+    CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent(), 1.0, 0, 0,
+                                               key_mapping_retry, NULL);
+    CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopDefaultMode);
+    CFRelease(t);
 }
 
 static int get_feature(IOHIDDeviceRef dev, uint8_t rid) {
@@ -470,6 +550,15 @@ static void on_match(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) 
     }
     g_dev = dev;
     enable_touchpad(dev);
+    if (g_swap_cmd_ctrl) {
+        if (g_mode == MODE_CHECK) {
+            int n = apply_key_mapping();
+            printf(n > 0 ? "Control and Command swapped on this keyboard.\n"
+                         : "Could not swap Control and Command: keyboard service not found.\n");
+        } else {
+            schedule_key_mapping();
+        }
+    }
     if (g_mode == MODE_CHECK) { CFRunLoopStop(CFRunLoopGetMain()); return; }
 
     IOHIDDeviceRegisterInputReportCallback(dev, g_buf, sizeof g_buf, on_report, NULL);
@@ -507,6 +596,7 @@ static void usage(const char *p) {
            "  --ignore-confidence  accept contacts the pad marks as palms\n"
            "  --no-corner-click  pressing the bottom-right of the pad is a normal left click\n"
            "  --button-area F    height of the bottom button strip, 0-1 of the pad (default 0.2)\n"
+           "  --swap-cmd-ctrl    swap Control and Command on this keyboard (Ctrl+C / Ctrl+V)\n"
            "  --force            drive a touchpad whose report layout is not the known one\n"
            "  --vendor 0xVID     USB/BT vendor ID to match (default 0x0A5C)\n"
            "  --product 0xPID    product ID to match (default 0x0000)\n"
@@ -527,6 +617,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--ignore-confidence")) g_need_conf = 0;
         else if (!strcmp(a, "--no-corner-click")) g_corner = 0;
         else if (!strcmp(a, "--force")) g_force = 1;
+        else if (!strcmp(a, "--swap-cmd-ctrl")) g_swap_cmd_ctrl = 1;
         else if ((!strcmp(a, "--button-area") || !strcmp(a, "--corner-height")) && i + 1 < argc)
             g_area_h = atof(argv[++i]);
         else if (!strcmp(a, "-v")) g_verbose = 1;

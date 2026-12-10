@@ -7,7 +7,8 @@ the keys work but the touchpad does nothing, because macOS has no driver for Win
 precision touchpads. Linux and Windows do, which is why the same keyboard works there.
 
 This is a small user-space driver: it reads the touchpad's finger reports and turns them
-into normal macOS pointer events. It needs no kernel extension and no change to macOS
+into normal macOS pointer events. It can also swap Control and Command on the keyboard,
+so Ctrl+C, Ctrl+V and the rest work as they do on Windows and Linux. It needs no kernel extension and no change to macOS
 security settings, and it uninstalls cleanly.
 
 ## Supported keyboard
@@ -29,7 +30,8 @@ paired with your Mac.
 ```sh
 git clone https://github.com/FabioRNobrega/mac-ptp-touchpad.git
 cd mac-ptp-touchpad
-make install       # builds it, installs it to ~/.local/bin and starts it at every login
+make install ARGS="--swap-cmd-ctrl"   # builds it, installs it to ~/.local/bin, starts it at every login
+                                      # (leave out ARGS to keep Command/Control as they are)
 make permissions   # opens the two privacy settings it needs
 ```
 
@@ -84,12 +86,35 @@ strip of the pad (20% of its height) acts as two buttons.
 A finger resting in the bottom strip doesn't move the pointer or start a scroll, so you
 can keep your thumb on the "button".
 
+## Ctrl+C / Ctrl+V: swap Control and Command
+
+The keyboard has a Windows layout (`Ctrl` `Fn` `Win` `Alt`). On a Mac, `Win` acts as
+Command, so copy is Win+C. With `--swap-cmd-ctrl` the driver swaps the two on this
+keyboard only (your Mac's built-in keyboard is unchanged):
+
+| Key on the keyboard | Acts as |
+|---|---|
+| Ctrl | Command: Ctrl+C copies, Ctrl+V pastes, Ctrl+Space opens Spotlight |
+| Win | Control |
+
+The swap is applied every time the keyboard connects. To turn it on:
+
+```sh
+make install ARGS="--swap-cmd-ctrl"
+```
+
+Prefer to do it without the driver? macOS can do it too: **System Settings → Keyboard →
+Keyboard Shortcuts… → Modifier Keys**, pick "Bluetooth Keyboard", and set Control to
+Command and Command to Control. **Use one or the other, not both**: both together cancel
+each other out.
+
 ## Options
 
 Pass options with `ARGS`, for example `make install ARGS="--speed 1.4 --no-tap"`.
 
 | Option | Effect |
 |---|---|
+| `--swap-cmd-ctrl` | Swap Control and Command on this keyboard |
 | `--speed X` | Pointer speed multiplier (default 1.0) |
 | `--scroll X` | Scroll speed multiplier (default 1.0) |
 | `--no-tap` | Turn off tap to click |
@@ -124,6 +149,9 @@ Tap timing is set by `TAP_MAX_TIME` and `TAP_DRAG_WINDOW` in `ptp-touchpad.c`.
 - **"report layout differs".** Your touchpad sends its data in a different format. Please
   open an issue with the output of
   `ioreg -r -c IOHIDDevice -l | grep -E '"Product"|ReportDescriptor'`.
+- **Ctrl+C still doesn't copy.** Check `make status` for "Control and Command swapped".
+  If you also set Modifier Keys in System Settings for this keyboard, the two swaps cancel
+  out: reset that setting to defaults.
 - **Pointer too slow or too fast.** Reinstall with `ARGS="--speed 1.5"` (or lower).
 
 ## How it works
@@ -140,7 +168,10 @@ macOS, so typing is unaffected) and:
 2. reads touch report `0x07`, which holds up to 4 fingers (tip, confidence, ID, X 0–1684,
    Y 0–836), a scan time, the finger count and the click button,
 3. tracks fingers by ID and turns the motion into pointer, click, drag and scroll events
-   with Core Graphics (`CGEventPost`).
+   with Core Graphics (`CGEventPost`),
+4. with `--swap-cmd-ctrl`, sets a `UserKeyMapping` on this keyboard's HID service (the same
+   per-device remap `hidutil property --set` makes). macOS drops it when the keyboard
+   disconnects, so the driver sets it again on every connect.
 
 It runs at login as a launchd agent (`~/Library/LaunchAgents/io.github.fabiornobrega.ptp-touchpad.plist`),
 which restarts it if it ever exits. When the keyboard disconnects it waits for it to come back.
